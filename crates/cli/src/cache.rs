@@ -395,6 +395,7 @@ fn shell_byte(s: Option<Shell>) -> u8 {
         Some(Shell::Bash) => 3,
         Some(Shell::Dash) => 4,
         Some(Shell::BusyboxSh) => 5,
+        Some(Shell::Zsh) => 6,
     }
 }
 
@@ -442,11 +443,21 @@ fn key_bytes(options: &Options, spec: &CheckSpec) -> Vec<u8> {
     for c in &spec.optional_checks {
         w.str(c);
     }
+    // Template mode changes what is parsed: by option or rc key; a file name is hashed above.
+    w.u8(spec.optional_checks.iter().any(|c| c == shelllint_checker::TEMPLATE_JINJA) as u8);
     w.u64(spec.safe_vars.len() as u64);
     for v in &spec.safe_vars {
         w.str(v);
     }
     w.opt_bool(spec.strict_env_vars);
+    match spec.bash_version {
+        None => w.u8(0),
+        Some(v) => {
+            w.u8(1);
+            w.u8(v.major());
+            w.u8(v.minor());
+        }
+    }
     w.u8(spec.min_severity_explicit as u8);
     w.u8(spec.ignore_directives as u8);
     w.u8(spec.report_unused_disables as u8);

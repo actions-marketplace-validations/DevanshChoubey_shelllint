@@ -13,7 +13,7 @@ use shelllint_core::ast::{Annotation, Id};
 use shelllint_core::astlib::{e4m, executable_from_shebang, get_associative_arrays};
 use shelllint_core::interface::Severity::{ErrorC, InfoC, StyleC, WarningC};
 use shelllint_core::interface::{
-    Code, Comment, ParseSpec, Position, PositionedComment, SystemInterface, new_positioned_comment,
+    Code, Comment, ParseSpec, Position, PositionedComment, Shell, SystemInterface, new_positioned_comment,
 };
 use shelllint_core::prelude::please_report;
 
@@ -314,6 +314,17 @@ impl<'a> P<'a> {
                     }
                 }
             }
+            // DIVERGENCE: shelllint extension. `template=jinja` is read before parsing
+            // (see `crate::jinja`); here it only has to be accepted.
+            "template" => {
+                let pos = self.get_position();
+                let value =
+                    self.annotation_plain_or_quoted(&|p| Ok(p.many1(|p| p.letter())?.into_iter().collect::<String>()))?;
+                if value != "jinja" {
+                    self.parse_note_at(pos, Severity::ErrorC, 1146, "Unknown template value. Expected jinja.");
+                }
+                vec![]
+            }
             // DIVERGENCE: `safe-vars` and `strict-env-vars` are not in upstream.
             "safe-vars" => self.annotation_plain_or_quoted(&|p| {
                 p.sep_by(
@@ -340,6 +351,23 @@ impl<'a> P<'a> {
                             Severity::ErrorC,
                             1146,
                             "Unknown strict-env-vars value. Expected true/false.",
+                        );
+                        vec![]
+                    }
+                }
+            }
+            // DIVERGENCE: `bash-version=` is not in upstream.
+            "bash-version" => {
+                let pos = self.get_position();
+                let value = self.annotation_filename()?;
+                match value.parse::<shelllint_core::interface::BashVersion>() {
+                    Ok(v) => vec![Annotation::BashVersion(v)],
+                    Err(_) => {
+                        self.parse_note_at(
+                            pos,
+                            Severity::ErrorC,
+                            1146,
+                            "Unknown bash-version value. Expected a bash release from 3.0 to 5.3, like 3.2.",
                         );
                         vec![]
                     }
@@ -769,7 +797,7 @@ impl<'a> P<'a> {
     pub(crate) fn read_config_file(&mut self, filename: &str) -> PR<Vec<Annotation>> {
         fn error_for(filename: &str, err: &ParseError) -> String {
             let line = format!("line {}", err.pos.line);
-            let suggestion = get_string_from_parsec(&err.messages);
+            let suggestion = get_string_from_parsec(err.messages.as_slice());
             format!("Failed to process {}, {}: {}", e4m(filename), line, suggestion)
         }
 
@@ -816,8 +844,8 @@ impl<'a> P<'a> {
 
     pub(crate) fn read_script_file(&mut self, sourced: bool) -> PR<Id> {
         fn is_valid_shell(s: &str) -> Option<bool> {
-            let good_shells = ["sh", "ash", "dash", "busybox sh", "bash", "bats", "ksh", "oksh"];
-            let bad_shells = ["awk", "csh", "expect", "fish", "perl", "python", "python3", "ruby", "tcsh", "zsh"];
+            let good_shells = ["sh", "ash", "dash", "busybox sh", "bash", "bats", "ksh", "oksh", "zsh"];
+            let bad_shells = ["awk", "csh", "expect", "fish", "perl", "python", "python3", "ruby", "tcsh"];
             let good = s.is_empty() || good_shells.iter().any(|g| s.starts_with(g));
             let bad = bad_shells.iter().any(|b| s.starts_with(b));
             if good {
@@ -902,6 +930,28 @@ impl<'a> P<'a> {
                 let ignore_shebang = shell_annotation_specified || shell_flag_specified;
 
                 let executable = executable_from_shebang(&shebang_string);
+                // DIVERGENCE: settle the dialect the way the analyzer's
+                // `determine_shell` will. Sourced files keep the root's.
+                if !sourced {
+                    p.env.dialect = if let Some(s) = p.env.shell_type_override {
+                        s
+                    } else {
+                        let candidate = annotations
+                            .iter()
+                            .find_map(|a| match a {
+                                Annotation::ShellOverride(s) => Some(s.clone()),
+                                _ => None,
+                            })
+                            .or_else(|| {
+                                annotations.iter().find_map(|a| match a {
+                                    Annotation::ShellFromNix(s) => Some(s.clone()),
+                                    _ => None,
+                                })
+                            })
+                            .unwrap_or_else(|| executable.clone());
+                        shell_for_executable(&candidate).or(p.env.fallback_shell).unwrap_or(Shell::Bash)
+                    };
+                }
                 // DIVERGENCE: a nix-shell shebang with a shell (or none, meaning
                 // bash) is not an unrecognized shebang (SC1008).
                 if !ignore_shebang && nix_shell.is_none() {
@@ -974,7 +1024,7 @@ impl<'a> P<'a> {
 
 pub(crate) fn make_error_for(parsec_error: &ParseError) -> ParseNote {
     let pos = parsec_error.pos;
-    ParseNote::new(pos, pos, ErrorC, 1072, &get_string_from_parsec(&parsec_error.messages))
+    ParseNote::new(pos, pos, ErrorC, 1072, &get_string_from_parsec(parsec_error.messages.as_slice()))
 }
 
 /// `errors` are the `Message` texts of the Parsec error (`ParseError::messages`).
@@ -982,8 +1032,14 @@ pub(crate) fn make_error_for(parsec_error: &ParseError) -> ParseNote {
 /// `engine::ParseError`): due to not knowing Parsec, none of these are
 /// actually helpful. <?> has been hidden and we only show explicit fail
 /// statements.
-pub(crate) fn get_string_from_parsec(errors: &[String]) -> String {
-    let first = errors.iter().rev().find(|s| !s.is_empty()).map(|s| format!("{s}.")).unwrap_or_default();
+pub(crate) fn get_string_from_parsec<S: AsRef<str>>(errors: &[S]) -> String {
+    let first = errors
+        .iter()
+        .map(AsRef::as_ref)
+        .rev()
+        .find(|s: &&str| !s.is_empty())
+        .map(|s| format!("{s}."))
+        .unwrap_or_default();
     first + " Fix any mentioned problems and try again."
 }
 
@@ -1020,6 +1076,12 @@ pub(crate) fn parse_shell(env: Environment<'_>, name: &str, contents: &str) -> P
     }
 
     let (result, p) = run_parser(env, |p| p.parse_with_notes(|p| p.read_script()), name, contents);
+    // A nesting error may have been swallowed by a combinator that let the
+    // parse finish; the tree is then incomplete, so report the error.
+    let result = match &p.too_deep {
+        Some(e) => Err(e.clone()),
+        None => result,
+    };
     // The Haskell note lists are newest first; ours are oldest first.
     let parse_problems: Vec<ParseNote> = p.sys.parse_problems.iter().rev().cloned().collect();
     match result {
@@ -1154,6 +1216,10 @@ impl<'a> P<'a> {
 
     fn parsed(&mut self, associative: &[String], name: &str, pos: SourcePos, src: &str) -> PR<Id> {
         if associative.iter().any(|s| s == name) {
+            if self.env.is_zsh() {
+                // DIVERGENCE: a zsh subscript may open with flags, `h[(e)$k]=v`.
+                return self.sub_parse(pos, |p| p.called("associative array index", |p| p.zsh_assoc_index()), src);
+            }
             self.sub_parse(pos, |p| p.called("associative array index", |p| p.read_index_span()), src)
         } else {
             self.sub_parse(
@@ -1220,6 +1286,8 @@ pub(crate) fn parse_script(sys: &dyn SystemInterface, spec: &ParseSpec) -> Parse
         current_filename: spec.filename.clone(),
         ignore_rc: spec.ignore_rc,
         shell_type_override: spec.shell_type_override,
+        fallback_shell: spec.fallback_shell,
+        dialect: Environment::initial_dialect(spec.shell_type_override, spec.fallback_shell),
         ignore_directives: spec.ignore_directives,
     };
     parse_shell(env, &spec.filename, &spec.script)
@@ -1293,7 +1361,7 @@ mod tests {
     fn get_string_from_parsec_uses_last_nonempty_message() {
         let msgs = vec!["Expected 'fi'".to_string(), "".to_string()];
         assert_eq!(get_string_from_parsec(&msgs), "Expected 'fi'. Fix any mentioned problems and try again.");
-        assert_eq!(get_string_from_parsec(&[]), " Fix any mentioned problems and try again.");
+        assert_eq!(get_string_from_parsec::<String>(&[]), " Fix any mentioned problems and try again.");
     }
 
     #[test]
@@ -1358,5 +1426,49 @@ mod tests {
         assert_eq!(anns, vec![Annotation::DisableComment(1234, 1235)]);
         let mut p = P::new(Environment { ignore_rc: true, ..env }, "script", "");
         assert!(p.run(|p| p.read_config_file("script")).unwrap().is_empty());
+    }
+
+    /// The dialect the parser settles on (`Environment::is_zsh`).
+    fn dialect_of(script: &str, over: Option<Shell>, fallback: Option<Shell>, rc: Option<&str>) -> Shell {
+        let sys = mock_rc_file(rc.unwrap_or(""), mocked_system_interface(vec![]));
+        let env = Environment {
+            system_interface: &sys,
+            shell_type_override: over,
+            fallback_shell: fallback,
+            dialect: Environment::initial_dialect(over, fallback),
+            ignore_rc: rc.is_none(),
+            ..test_environment()
+        };
+        let mut p = P::new(env, "script", script);
+        let _ = p.run(|p| p.read_script());
+        assert_eq!(p.env.is_zsh(), p.env.dialect == Shell::Zsh);
+        p.env.dialect
+    }
+
+    #[test]
+    fn dialect_is_zsh_for_zsh_shebangs_overrides_directives_rc_and_fallback() {
+        let zsh = |script: &str| dialect_of(script, None, None, None);
+        assert_eq!(zsh("#!/bin/zsh\necho hi\n"), Shell::Zsh);
+        assert_eq!(zsh("#!/usr/bin/env zsh\necho hi\n"), Shell::Zsh);
+        assert_eq!(zsh("#!/bin/sh\n# shellcheck shell=zsh\necho hi\n"), Shell::Zsh);
+        assert_eq!(zsh("# shellcheck shell=zsh\necho hi\n"), Shell::Zsh);
+        assert_eq!(dialect_of("echo hi\n", Some(Shell::Zsh), None, None), Shell::Zsh);
+        assert_eq!(dialect_of("#!/bin/bash\necho hi\n", Some(Shell::Zsh), None, None), Shell::Zsh);
+        assert_eq!(dialect_of("echo hi\n", None, Some(Shell::Zsh), None), Shell::Zsh);
+        assert_eq!(dialect_of("echo hi\n", None, None, Some("shell=zsh\n")), Shell::Zsh);
+        assert!(Environment::initial_dialect(Some(Shell::Zsh), None) == Shell::Zsh);
+    }
+
+    #[test]
+    fn dialect_is_not_zsh_for_other_shells() {
+        let d = |script: &str| dialect_of(script, None, None, None);
+        assert_eq!(d("#!/bin/bash\necho hi\n"), Shell::Bash);
+        assert_eq!(d("echo hi\n"), Shell::Bash);
+        assert_eq!(d("#!/bin/sh\necho hi\n"), Shell::Sh);
+        assert_eq!(d("#!/bin/ksh\necho hi\n"), Shell::Ksh);
+        assert_eq!(d("#!/bin/zsh\n# shellcheck shell=bash\necho hi\n"), Shell::Bash);
+        assert_eq!(dialect_of("#!/bin/zsh\necho hi\n", Some(Shell::Bash), None, None), Shell::Bash);
+        assert_eq!(dialect_of("echo hi\n", None, Some(Shell::Dash), None), Shell::Dash);
+        assert_eq!(dialect_of("echo hi\n", None, None, Some("shell=sh\n")), Shell::Sh);
     }
 }

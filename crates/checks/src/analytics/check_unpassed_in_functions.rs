@@ -9,7 +9,13 @@ use shelllint_analyzer::analyzerlib::{
 use shelllint_analyzer::api::{CheckEntry, CheckKind};
 use shelllint_core::ast::{Id, Token};
 use shelllint_core::astlib::{e4m, get_braced_modifier, get_literal_string, get_path, oversimplify};
-use shelllint_core::interface::TokenComment;
+use shelllint_core::interface::{Shell, TokenComment};
+
+use crate::zsh_support::zsh_registered_functions;
+
+/// The name the zsh parser gives an anonymous function (`ANON_FUNCTION_NAME`
+/// in the parser crate, which this crate does not depend on).
+const ANON_FUNCTION_NAME: &str = "zsh-anonymous-function";
 
 pub(crate) static ENTRY: CheckEntry = CheckEntry {
     module: "Analytics.hs",
@@ -54,8 +60,13 @@ fn check_unpassed_in_functions(params: &Params<'_>, root: Id) -> Vec<TokenCommen
         groups.entry(x.0.clone()).or_default().push(x);
     }
 
+    // DIVERGENCE: zsh passes arguments to hook, widget and completion functions itself.
+    let registered = zsh_registered_functions(params);
     let mut c = Comments::default();
     for group in groups.values() {
+        if registered.contains(&group[0].0) {
+            continue;
+        }
         warn_for_group(params, &function_map, group, &mut c);
     }
     c.into_vec()
@@ -63,6 +74,20 @@ fn check_unpassed_in_functions(params: &Params<'_>, root: Id) -> Vec<TokenCommen
 
 fn find_function(params: &Params<'_>, t: Id) -> Option<(String, Id)> {
     let Token::T_Function(_, _, name, body) = params.ast.get(t) else { return None };
+    // DIVERGENCE: a zsh anonymous function is called where it is written, with
+    // the arguments following its body, so it has no callers to pair up. Only
+    // zsh's parser makes this name; in other shells it is an ordinary name.
+    if params.shell_type == Shell::Zsh && name == ANON_FUNCTION_NAME {
+        return None;
+    }
+    // DIVERGENCE: a function defined in a sourced file may have callers we
+    // cannot see, so SC2119/SC2120 only pair calls with same-file definitions.
+    if get_path(params.ast, t)
+        .into_iter()
+        .any(|x| matches!(params.ast.get(x), Token::T_SourceCommand(..)))
+    {
+        return None;
+    }
     let flow = get_variable_flow(params, *body);
     if flow.iter().any(|x| is_positional_reference(params, t, x))
         && !flow.iter().any(is_positional_assignment)

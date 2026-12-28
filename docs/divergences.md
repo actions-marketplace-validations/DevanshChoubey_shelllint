@@ -23,10 +23,25 @@ would make the port worse without making it more correct.
   starting from 255)`, exit 1. We decode the list leniently, report the
   undecodable name as missing (exit 2) and still check the other files.
 
+- **Deep nesting.** Upstream has no nesting limit. On input nested about
+  100k deep it times out, runs out of memory, or (in the Rust port before this
+  limit) overflowed the stack. We stop at `MAX_NESTING` (1000) nested reader
+  frames and report SC1072 `Nesting is deeper than 1000 levels. Fix any
+  mentioned problems and try again.` with exit 1. Measured: 998 nested `{`
+  groups and 499 nested `$(` are accepted. `bash -n` accepts about 4000 `{`
+  and 1000 `$(`, so a bash-valid script can hit this limit. The limit is in
+  `crates/parser/src/engine.rs`; the tests are `crates/cli/tests/deep_nesting.rs`.
+
 ## Behaviour that changes without a flag
 
 These differ from ShellCheck even in a run that uses no shelllint option. The
 parity corpus doesn't exercise them.
+
+- **zsh scripts are linted.** ShellCheck reports SC1071 for a zsh shebang and stops.
+  shelllint parses and checks the script. See [extensions.md](extensions.md#zsh).
+  The parity runner skips scripts with a zsh shebang and no forced shell, as the
+  oracle does.
+- **`-r` picks up zsh files**: `.zsh`, `.zsh-theme` and zsh shebangs.
 
 - **`nix-shell` shebangs.** `#!/usr/bin/env nix-shell` no longer gives SC1008.
   The shell comes from the `#! nix-shell -i <shell>` lines directly after the
@@ -37,9 +52,13 @@ parity corpus doesn't exercise them.
   the rc file's directory. A real directory named `RCDIR` needs `./RCDIR`.
 - **New directive and rc keys** (`severity`, `external-vars`, `source-functions`,
   `disable-start`, `disable-end`, `disable-line`, `color`, `wiki-link-count`,
-  `modern-dialects`).
+  `modern-dialects`, `template`, `bash-version`).
   ShellCheck reports or ignores these as unknown. An invalid `severity=` in a
   directive gives SC1147, a code ShellCheck doesn't use.
+- **Bash version target.** `--bash-version`, `bash-version=` and the directive turn on
+  SC9100 to SC9137, warnings about bash features newer than the target. They're
+  off until a target is set, so a run without one is unchanged
+  (see [extensions.md](extensions.md#bash-version-targeting)).
 - **Repeated `source`.** Mutually sourcing scripts are expanded at most 512
   times per checked script, then repeats are treated as empty with no
   diagnostic. This is what stops the runaway memory use. Normal scripts never
@@ -48,6 +67,24 @@ parity corpus doesn't exercise them.
   ShellCheck's rows and column layout are unchanged.
 - **Abbreviated long options** resolve against ShellCheck's own options first, so
   `--ver` is still `--version`. Otherwise they can reach a shelllint option.
+- **Trap handlers.** A function whose name appears as a command in a `trap`
+  action, either a bare name (`trap cleanup EXIT`) or a literal string
+  (`trap 'quit; exit' EXIT`), counts as invoked, so it no longer gets SC2329.
+  A later `trap - EXIT` doesn't change that, and non-literal actions aren't read.
+- **Namerefs.** A variable declared with `-n` (`local`, `declare`, `typeset`) counts
+  as used, because writing to it writes to its target. A literal target, as in
+  `declare -n ref=array`, counts as used too. A dynamic target such as `"$1"`
+  only covers the nameref itself. ShellCheck reports SC2034 on both.
+- **SC2119 and SC2120** only pair calls with function definitions in the same
+  file. A function from a sourced file may have callers we can't see, so it's
+  skipped. Functions defined in the checked file behave as before.
+- **`~/` in `source`.** `source ~/.bashrc` is treated like `source "$HOME/.bashrc"`:
+  the prefix is dropped, and the rest is searched in the script's directory and
+  the source paths, so `-x -P "$HOME"` follows it. ShellCheck gives SC1090. When
+  the file is not followed (no `-x`, or not found) we give SC1090 too, the same
+  warning as ShellCheck. The real `$HOME` is never read, and `~user/x` is unchanged.
+- **Jinja templates.** Files named `*.j2`, `*.jinja` or `*.jinja2` are checked in
+  template mode (see [extensions.md](extensions.md#templates)).
 
 ## Related notes
 

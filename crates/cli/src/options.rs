@@ -156,7 +156,7 @@ pub fn options() -> Vec<OptDescr> {
             "SOURCEPATHS",
             "Specify path when looking for sourced files (\"SCRIPTDIR\" for script's dir)",
         ),
-        o("s", &["shell"], Req("shell"), "SHELLNAME", "Specify dialect (sh, bash, dash, ksh, busybox)"),
+        o("s", &["shell"], Req("shell"), "SHELLNAME", "Specify dialect (sh, bash, dash, ksh, busybox, zsh)"),
         o(
             "S",
             &["severity"],
@@ -248,6 +248,7 @@ pub fn options() -> Vec<OptDescr> {
             "",
             "Accept newer shell features (POSIX.1-2024, ash, bash 5.1)",
         ),
+        o("", &["template"], Req("template"), "jinja", "Treat the script as a Jinja template"),
         o("", &["ignore-directives"], No("ignore-directives"), "", "Don't honour 'disable=' directives in files"),
         o(
             "",
@@ -258,6 +259,13 @@ pub fn options() -> Vec<OptDescr> {
         ),
         o("", &["safe-vars"], Req("safe-vars"), "VAR1,VAR2..", "Treat these variables as free of spaces and globs"),
         o("", &["strict-env-vars"], No("strict-env-vars"), "", "Warn about unassigned uppercase variables too"),
+        o(
+            "",
+            &["bash-version"],
+            Req("bash-version"),
+            "X.Y",
+            "Warn about bash features newer than this release (3.0-5.3)",
+        ),
     ]
 }
 

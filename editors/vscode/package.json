@@ -2,7 +2,7 @@
   "name": "shelllint",
   "displayName": "ShellCheck (Rust)",
   "description": "ShellCheck diagnostics, quick fixes and hovers via the shelllint language server.",
-  "version": "0.2.1",
+  "version": "0.5.0",
   "publisher": "shelllint",
   "license": "GPL-3.0-or-later",
   "repository": {
@@ -53,7 +53,8 @@
             "bash",
             "dash",
             "ksh",
-            "busybox"
+            "busybox",
+            "zsh"
           ],
           "default": "auto",
           "enumDescriptions": [
@@ -62,7 +63,8 @@
             "Bash",
             "Dash",
             "Korn shell",
-            "BusyBox sh"
+            "BusyBox sh",
+            "Zsh"
           ],
           "description": "Shell dialect to check against when the script does not say."
         },

@@ -45,6 +45,11 @@ impl<'a> P<'a> {
         self.not_followed_by2(|p| p.alt(|p| p.g_and_if().map(drop), |p| p.read_case_separator().map(drop)))?;
         self.not_followed_by2(|p| p.string("&>"))?;
         let start = self.get_position();
+        if self.env.is_zsh()
+            && let Some(r) = self.zsh_disown_separator()?
+        {
+            return Ok(r);
+        }
         let f = alt!(
             self,
             |p: &mut Self| p.try_(|p| {
@@ -163,7 +168,12 @@ impl<'a> P<'a> {
                         (&["let"], Self::read_let_suffix),
                         (&["eval"], Self::read_eval_suffix),
                     ];
-                    let parser = get_parser(Self::read_cmd_suffix, &chosen, &table);
+                    // DIVERGENCE: zsh `repeat N var=(a b)` runs an assignment N times.
+                    let parser = if p.env.is_zsh() && is_command(&chosen, &["repeat"]) {
+                        Self::read_modifier_suffix
+                    } else {
+                        get_parser(Self::read_cmd_suffix, &chosen, &table)
+                    };
                     let suffix = p.option(Vec::new(), parser)?;
 
                     let mut all = prefix.clone();
@@ -300,11 +310,34 @@ impl<'a> P<'a> {
         let file = get_file(ast, &args);
         let override_ = self.get_source_override();
         let ast = &self.user.ast;
+        let overridden = override_.is_some();
         let literal_file = override_
             .or_else(|| file.and_then(|f| get_literal_string(ast, f)))
-            .or_else(|| file.and_then(|f| strip_dynamic_prefix(ast, f)))
-            // Hack to avoid 'source ~/foo' trying to read from literal tilde
-            .filter(|name| !name.starts_with("~/"));
+            .or_else(|| file.and_then(|f| strip_dynamic_prefix(ast, f)));
+        // DIVERGENCE: upstream refuses `source ~/foo` (SC1090) so it never reads
+        // a literal "~" directory. Here `~/foo` is treated exactly like
+        // `$HOME/foo`: the prefix is dropped and `foo` is searched in the
+        // script's directory and the source paths. The real $HOME is not read.
+        // Only an unquoted leading `~/` is a tilde: a quoted one is not expanded by the shell.
+        // A `# shellcheck source=` directive value already has its `~` expanded, so it is left alone.
+        let unquoted_tilde = !overridden
+            && file.is_some_and(|f| match ast.get(f) {
+                Token::T_NormalWord(parts) => {
+                    matches!(parts.first().map(|&p| ast.get(p)), Some(Token::T_Literal(s)) if s.starts_with("~/"))
+                }
+                Token::T_Literal(s) => s.starts_with("~/"),
+                _ => false,
+            });
+        // Any other `~/` path is not followed (SC1090), as upstream does.
+        let mut tilde_rewritten = false;
+        let literal_file = literal_file.and_then(|name| match name.strip_prefix("~/") {
+            Some(rest) if unquoted_tilde => {
+                tilde_rewritten = true;
+                Some(format!("./{rest}"))
+            }
+            Some(_) => None,
+            None => Some(name),
+        });
         let file_id = file.unwrap_or(cmd);
         let Some(filename) = literal_file else {
             self.parse_note_at_id(
@@ -360,6 +393,18 @@ impl<'a> P<'a> {
             other => other,
         };
         match input {
+            Err(_) if tilde_rewritten => {
+                // DIVERGENCE: a `~/` file that cannot be followed (no -x, or not
+                // found) is reported exactly like upstream: SC1090, not SC1091
+                // about the rewritten `./` name.
+                self.parse_note_at_id(
+                    file_id,
+                    WarningC,
+                    1090,
+                    "ShellCheck can't follow non-constant source. Use a directive to specify location.",
+                );
+                Ok(t)
+            }
             Err(err) => {
                 self.parse_note_at_id(file_id, InfoC, 1091, &format!("Not following: {err}"));
                 Ok(t)

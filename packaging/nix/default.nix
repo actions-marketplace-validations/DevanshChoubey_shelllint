@@ -5,7 +5,7 @@
 
 rustPlatform.buildRustPackage {
   pname = "shelllint";
-  version = "0.2.1";
+  version = "0.5.0";
 
   src = lib.cleanSource ../..;
   cargoLock.lockFile = ../../Cargo.lock;

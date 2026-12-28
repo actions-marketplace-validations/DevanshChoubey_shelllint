@@ -91,10 +91,12 @@ const EXTENSION_HELP: &str = concat!(
     "                      --source-functions=NAMES   Follow calls to these functions (comma separated) like 'source'\n",
     "                      --source-from-path         Look up a bare sourced filename on $PATH\n",
     "                      --modern-dialects          Accept newer shell features (POSIX.1-2024, ash, bash 5.1)\n",
+    "                      --template=jinja           Treat the script as a Jinja template\n",
     "                      --ignore-directives        Don't honour 'disable=' directives in files\n",
     "                      --report-unused-disables   Report 'disable=' codes that suppress nothing (SC9006)\n",
     "                      --safe-vars=VAR1,VAR2..    Treat these variables as free of spaces and globs\n",
     "                      --strict-env-vars          Warn about unassigned uppercase variables too\n",
+    "                      --bash-version=X.Y         Warn about bash features newer than this release (3.0-5.3)\n",
 );
 
 /// `--help` as this port prints it: upstream's text (help.txt, verbatim)
@@ -104,6 +106,11 @@ fn expected_help() -> String {
     let oracle = include_str!("help.txt").replace(
         "(checkstyle, diff, gcc, json, json1, quiet, tty)",
         "(checkstyle, context, diff, gcc, github, json, json1, quiet, sarif, tty)",
+    );
+    // zsh is an extension dialect, so the dialect list differs from upstream's.
+    let oracle = oracle.replace(
+        "Specify dialect (sh, bash, dash, ksh, busybox)",
+        "Specify dialect (sh, bash, dash, ksh, busybox, zsh)",
     );
     let body = oracle.strip_suffix('\n').unwrap();
     format!("{}{}\n", body, EXTENSION_HELP)
@@ -189,10 +196,12 @@ fn every_help_flag_is_accepted() {
         ("--source-functions", &["--source-functions=load,use", "-"]),
         ("--source-from-path", &["--source-from-path", "-"]),
         ("--modern-dialects", &["--modern-dialects", "-"]),
+        ("--template", &["--template=jinja", "-"]),
         ("--ignore-directives", &["--ignore-directives", "-"]),
         ("--report-unused-disables", &["--report-unused-disables", "-"]),
         ("--safe-vars", &["--safe-vars=FOO,BAR", "-"]),
         ("--strict-env-vars", &["--strict-env-vars", "-"]),
+        ("--bash-version", &["--bash-version=3.2", "-"]),
     ];
     // An empty file list; `/dev/null` does not exist on Windows.
     let empty = tmpdir("empty-list").join("list");
@@ -244,7 +253,7 @@ fn exit_codes() {
     assert_eq!(run(&["-e", "SCx", "-"], CLEAN).code, 3);
     assert_eq!(run(&["-S", "bad", "-"], CLEAN).code, 4);
     assert_eq!(run(&["--color=bad", "-"], CLEAN).code, 4);
-    assert_eq!(run(&["-s", "zsh", "-"], CLEAN).code, 4);
+    assert_eq!(run(&["-s", "tcsh", "-"], CLEAN).code, 4);
     assert_eq!(run(&["-f", "nope", "-"], CLEAN).code, 4);
 }
 
@@ -275,7 +284,7 @@ fn bad_option_messages_match_oracle() {
         run(&["-f", "nope", "-"], "").stderr,
         "Unknown format nope\nSupported formats:\n  checkstyle\n  context\n  diff\n  gcc\n  github\n  json\n  json1\n  quiet\n  sarif\n  tty\n"
     );
-    assert_eq!(run(&["-s", "zsh", "-"], "").stderr, "Unknown shell: zsh\n");
+    assert_eq!(run(&["-s", "tcsh", "-"], "").stderr, "Unknown shell: tcsh\n");
     assert_eq!(run(&["-W", "x", "-"], "").stderr, "Invalid number: x\n");
     assert_eq!(run(&["--extended-analysis=maybe", "-"], "").stderr, "Invalid boolean, expected true/false: maybe\n");
 }

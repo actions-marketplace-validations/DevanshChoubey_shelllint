@@ -63,6 +63,7 @@ use std::sync::OnceLock;
 use shelllint_analyzer::api::CheckEntry;
 use shelllint_checker::{check_script, decode_string};
 use shelllint_checks::CHECKS;
+pub use shelllint_core::interface::{BashVersion, ParseBashVersionError};
 use shelllint_core::interface::{
     CheckSpec, Fix as CoreFix, InsertionPoint as CoreInsertionPoint, NewSystemInterface, PositionedComment,
     Severity as CoreSeverity, Shell as CoreShell, empty_check_spec,
@@ -87,6 +88,8 @@ pub enum Shell {
     Ksh,
     /// BusyBox `sh`.
     BusyboxSh,
+    /// Zsh.
+    Zsh,
 }
 
 impl From<Shell> for CoreShell {
@@ -97,6 +100,7 @@ impl From<Shell> for CoreShell {
             Shell::Dash => CoreShell::Dash,
             Shell::Ksh => CoreShell::Ksh,
             Shell::BusyboxSh => CoreShell::BusyboxSh,
+            Shell::Zsh => CoreShell::Zsh,
         }
     }
 }
@@ -476,6 +480,13 @@ impl LinterBuilder {
         if !codes.is_empty() {
             self.spec.included_warnings.get_or_insert_with(Vec::new).extend(codes);
         }
+        self
+    }
+
+    /// Warns about bash features newer than `version` (SC9100 to SC9137), such
+    /// as `declare -A` for 3.2. Only applies when the shell is bash. Off by default.
+    pub fn bash_version(mut self, version: BashVersion) -> Self {
+        self.spec.bash_version = Some(version);
         self
     }
 

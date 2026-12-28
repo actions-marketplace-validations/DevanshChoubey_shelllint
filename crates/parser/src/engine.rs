@@ -42,6 +42,7 @@
 // `String`, because `subParse` and `tryWithErrors` switch to inputs created at
 // parse time.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -122,24 +123,84 @@ pub fn update_pos_string(pos: SourcePos, s: &str) -> SourcePos {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ParseError {
     pub pos: SourcePos,
-    pub messages: Vec<String>,
+    pub messages: Messages,
     pub hidden: bool,
 }
+
+/// The `Message` texts of a `ParseError`, in order.
+// DIVERGENCE: Parsec keeps a `[Message]`. Almost every error has zero or one
+// message, usually a literal, so those cases are stored without allocating.
+// The order and contents are the same as the Haskell list.
+#[derive(Clone, Debug, Default)]
+pub enum Messages {
+    #[default]
+    Zero,
+    One(Cow<'static, str>),
+    Many(Vec<Cow<'static, str>>),
+}
+
+impl Messages {
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    pub fn as_slice(&self) -> &[Cow<'static, str>] {
+        match self {
+            Messages::Zero => &[],
+            Messages::One(m) => std::slice::from_ref(m),
+            Messages::Many(v) => v,
+        }
+    }
+
+    /// `self ++ other`
+    pub fn append(self, other: Messages) -> Messages {
+        match (self, other) {
+            (Messages::Zero, o) => o,
+            (s, Messages::Zero) => s,
+            (Messages::One(a), Messages::One(b)) => Messages::Many(vec![a, b]),
+            (Messages::One(a), Messages::Many(mut v)) => {
+                v.insert(0, a);
+                Messages::Many(v)
+            }
+            (Messages::Many(mut v), Messages::One(b)) => {
+                v.push(b);
+                Messages::Many(v)
+            }
+            (Messages::Many(mut v), Messages::Many(w)) => {
+                v.extend(w);
+                Messages::Many(v)
+            }
+        }
+    }
+
+    /// The messages as owned strings (for tests and diagnostics).
+    pub fn to_vec(&self) -> Vec<String> {
+        self.as_slice().iter().map(|m| m.to_string()).collect()
+    }
+}
+
+impl PartialEq for Messages {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for Messages {}
 
 impl ParseError {
     /// `newErrorUnknown pos`
     pub fn unknown(pos: SourcePos) -> Self {
-        ParseError { pos, messages: Vec::new(), hidden: false }
+        ParseError { pos, messages: Messages::Zero, hidden: false }
     }
 
     /// An error holding only a (Sys)UnExpect/Expect message.
     pub fn hidden(pos: SourcePos) -> Self {
-        ParseError { pos, messages: Vec::new(), hidden: true }
+        ParseError { pos, messages: Messages::Zero, hidden: true }
     }
 
     /// `newErrorMessage (Message msg) pos`
-    pub fn message(pos: SourcePos, msg: &str) -> Self {
-        ParseError { pos, messages: vec![msg.to_string()], hidden: false }
+    pub fn message(pos: SourcePos, msg: impl Into<Cow<'static, str>>) -> Self {
+        ParseError { pos, messages: Messages::One(msg.into()), hidden: false }
     }
 
     /// `errorIsUnknown`
@@ -192,10 +253,26 @@ impl Input {
         self.at >= self.buf.len()
     }
 
+    /// DIVERGENCE: extension (zsh lane P-C). The characters already consumed,
+    /// for the one rule that needs to look behind the cursor.
+    pub fn preceding(&self) -> &[char] {
+        &self.buf[..self.at]
+    }
+
     pub fn as_string(&self) -> String {
         self.as_slice().iter().collect()
     }
+
+    /// DIVERGENCE: zsh extension. Identifies this cursor (buffer and offset)
+    /// for memoising failed attempts; the buffer is kept alive by the memo.
+    pub(crate) fn position_key(&self) -> (usize, usize) {
+        (Rc::as_ptr(&self.buf) as *const u8 as usize, self.at)
+    }
 }
+
+/// DIVERGENCE: zsh extension. Nodes that copies of function bodies may create
+/// in one parse (`zsh_copy_budget`).
+pub(crate) const ZSH_COPY_BUDGET: usize = 1 << 16;
 
 /// Everything `P` restores when Parsec would continue from an earlier state.
 #[derive(Clone, Debug)]
@@ -224,7 +301,44 @@ pub struct P<'a> {
     pub(crate) source_expansions: u32,
     /// Files expanded so far in this script (resolved names); not rolled back.
     pub(crate) expanded_sources: std::collections::HashSet<String>,
+    /// zsh only: set while the condition of an `if` is read as a possible
+    /// one-line short `if` (`if [[ c ]] cmd`), where a word after a compound
+    /// condition is the body, not an error (SC1140/SC1141).
+    pub(crate) zsh_short_if: bool,
+    /// zsh only: inside a double-quoted string, where a `{` in `${...}` does
+    /// not nest (`"${x:-{a}"` is complete), unlike an unquoted one.
+    pub(crate) zsh_dquote: bool,
+    /// zsh only: `${...}` nested-brace attempts that already failed, keyed by
+    /// the cursor (`Input::position_key`). The input is kept alive so the key
+    /// stays unique. A failed attempt is a fact about its input, so replaying
+    /// its error is equivalent to re-parsing it, without the exponential cost.
+    pub(crate) zsh_nested_failed: std::collections::HashMap<(usize, usize), (Input, ParseError)>,
+    /// zsh only: tree nodes that may still be copied for extra function names
+    /// (see `zsh_function_definition`). Not rolled back: copies are never undone.
+    pub(crate) zsh_copy_budget: usize,
+    /// Number of `called` frames open now (see `MAX_NESTING`). Balanced on
+    /// every return path, so it is not part of any checkpoint.
+    pub(crate) nesting: u32,
+    /// Set once `nesting` would exceed `MAX_NESTING`: the error every
+    /// combinator that could retry an alternative returns from then on, so the
+    /// rest of the parse fails at once instead of trying each alternative.
+    pub(crate) too_deep: Option<ParseError>,
+    /// DIVERGENCE: zsh extension. Positions of the `()` pairs and newlines in
+    /// the buffer last asked about, so the `()` test on a line is a binary
+    /// search (`zsh_line_has_paren_pair`). The buffer is kept alive so its
+    /// pointer key stays unique.
+    pub(crate) zsh_line_index: Option<(Rc<[char]>, crate::area_zsh_functions::LineIndex)>,
+    /// zsh only: the last word scan of `zsh_closes_group` (see `WordScan`).
+    pub(crate) zsh_word_scan: Option<crate::area_zsh_functions::WordScan>,
 }
+
+/// DIVERGENCE: the most nested reader frames (`called` contexts, arithmetic
+/// groups) a parse may open. Input nested deeper stops with SC1072 instead of
+/// overflowing the parser's stack or backtracking without end. Real scripts
+/// nest a few levels. Measured: 998 nested `{` groups or 499 nested `$(` are
+/// accepted. `bash -n` accepts about 4000 `{` and 1000 `$(`, so a script that
+/// bash accepts can still be rejected here.
+pub const MAX_NESTING: u32 = 1000;
 
 impl<'a> P<'a> {
     /// A parser at `initialPos filename` with `initialUserState` and
@@ -243,7 +357,27 @@ impl<'a> P<'a> {
             env,
             source_expansions: 0,
             expanded_sources: std::collections::HashSet::new(),
+            zsh_short_if: false,
+            zsh_dquote: false,
+            zsh_nested_failed: std::collections::HashMap::new(),
+            zsh_copy_budget: ZSH_COPY_BUDGET,
+            nesting: 0,
+            too_deep: None,
+            zsh_line_index: None,
+            zsh_word_scan: None,
         }
+    }
+
+    /// DIVERGENCE: zsh extension. The buffer under the cursor and the cursor's
+    /// offset into it (the buffer is shared, not copied).
+    pub(crate) fn buffer_and_offset(&self) -> (Rc<[char]>, usize) {
+        (self.input.buf.clone(), self.input.at)
+    }
+
+    /// DIVERGENCE: zsh extension. The cursor's memo key and a copy of its input
+    /// (see `zsh_nested_failed`), without the `touch` that `get_input` does.
+    pub(crate) fn cursor_memo_key(&self) -> ((usize, usize), Input) {
+        (self.input.position_key(), self.input.clone())
     }
 
     /// Run a parser to completion: Parsec's `runParserT` result.
@@ -332,8 +466,16 @@ impl<'a> P<'a> {
     }
 
     // ---- error bookkeeping ---------------------------------------------
+    //
+    // `#[inline(never)]` on `merge_error`, `bind_merge`, `empty_fail`,
+    // `restore` and `begin`: every combinator instantiation (one per parser
+    // closure) would otherwise carry its own copy of them. The parser is bound
+    // by instruction-cache misses, and keeping these out of line makes a full
+    // check about 3-6% faster. `checkpoint` and `finish` are on the success
+    // path and are faster inlined.
 
     /// Parsec's `mergeError`.
+    #[inline(never)]
     pub fn merge_error(&self, e1: ParseError, e2: ParseError) -> ParseError {
         if e2.is_unknown() && !e1.is_unknown() {
             return e1;
@@ -343,9 +485,7 @@ impl<'a> P<'a> {
         }
         match self.compare_pos(e1.pos, e2.pos) {
             Ordering::Equal => {
-                let mut messages = e1.messages;
-                messages.extend(e2.messages);
-                ParseError { pos: e1.pos, messages, hidden: e1.hidden || e2.hidden }
+                ParseError { pos: e1.pos, messages: e1.messages.append(e2.messages), hidden: e1.hidden || e2.hidden }
             }
             Ordering::Greater => e1,
             Ordering::Less => e2,
@@ -354,6 +494,7 @@ impl<'a> P<'a> {
 
     /// The merge `parserBind` does when its second half is empty: skipped
     /// when the first half's error is unknown.
+    #[inline(never)]
     fn bind_merge(&self, prev: ParseError, own: ParseError) -> ParseError {
         if prev.is_unknown() { own } else { self.merge_error(prev, own) }
     }
@@ -371,6 +512,7 @@ impl<'a> P<'a> {
     }
 
     /// An empty failure with error `own`, merged with the carried error.
+    #[inline(never)]
     fn empty_fail(&mut self, own: ParseError) -> Fail {
         let prev = self.take_err();
         Fail::Empty(self.bind_merge(prev, own))
@@ -384,6 +526,7 @@ impl<'a> P<'a> {
 
     /// Return to a checkpoint. The carried error becomes unknown, as for a
     /// parser that is just starting.
+    #[inline(never)]
     pub fn restore(&mut self, cp: &Checkpoint) {
         self.input = cp.input.clone();
         self.pos = cp.pos;
@@ -393,6 +536,7 @@ impl<'a> P<'a> {
     }
 
     /// Start a combinator: stash the carried error and take a checkpoint.
+    #[inline(never)]
     fn begin(&mut self) -> (ParseError, Checkpoint) {
         let prev = self.take_err();
         (prev, self.checkpoint())
@@ -540,7 +684,7 @@ impl<'a> P<'a> {
     }
 
     /// `fail msg`
-    pub fn fail<T>(&mut self, msg: &str) -> PR<T> {
+    pub fn fail<T>(&mut self, msg: impl Into<Cow<'static, str>>) -> PR<T> {
         Err(self.empty_fail(ParseError::message(self.pos, msg)))
     }
 
@@ -579,6 +723,9 @@ impl<'a> P<'a> {
         p: impl FnOnce(&mut Self, &mut S) -> PR<T>,
         q: impl FnOnce(&mut Self, &mut S) -> PR<T>,
     ) -> PR<T> {
+        if let Some(e) = &self.too_deep {
+            return Err(Fail::Consumed(e.clone()));
+        }
         let (prev, cp) = self.begin();
         let (c1, r1) = self.sub(cp.consumed, |s| p(s, st));
         let e1 = match r1 {
@@ -586,6 +733,10 @@ impl<'a> P<'a> {
             Ok(v) => return self.finish(prev, false, Ok(v)),
             Err(e1) => e1,
         };
+        // DIVERGENCE: after a nesting error, no alternative runs (see `too_deep`).
+        if let Some(e) = self.too_deep.clone() {
+            return Err(Fail::Consumed(e));
+        }
         self.restore(&cp);
         let (c2, r2) = self.sub(cp.consumed, |s| q(s, st));
         match r2 {
@@ -662,6 +813,9 @@ impl<'a> P<'a> {
         let start = self.consumed;
         let mut acc = Vec::new();
         loop {
+            if let Some(e) = &self.too_deep {
+                return Err(Fail::Consumed(e.clone()));
+            }
             self.err = ParseError::unknown(self.pos);
             let cp = self.checkpoint();
             let (c, r) = self.sub(cp.consumed, &mut p);
@@ -787,6 +941,25 @@ impl<'a> P<'a> {
                 Some((f, y)) => x = combine(self, f, x, y),
             }
         }
+    }
+
+    /// Runs `p` one nesting level deeper, failing once `MAX_NESTING` levels
+    /// are open (see `too_deep`). Each reader that can recurse into itself
+    /// runs through here, with or without a context frame.
+    pub fn nested<T>(&mut self, p: impl FnOnce(&mut Self) -> PR<T>) -> PR<T> {
+        if let Some(e) = &self.too_deep {
+            return Err(Fail::Consumed(e.clone()));
+        }
+        if self.nesting >= MAX_NESTING {
+            // DIVERGENCE: SC1072 for nesting beyond `MAX_NESTING`; Parsec has no limit.
+            let e = ParseError::message(self.pos, format!("Nesting is deeper than {MAX_NESTING} levels"));
+            self.too_deep = Some(e.clone());
+            return Err(Fail::Consumed(e));
+        }
+        self.nesting += 1;
+        let r = p(self);
+        self.nesting -= 1;
+        r
     }
 
     /// `chainr1 p op`, combining right to left.
